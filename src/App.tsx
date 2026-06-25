@@ -1,6 +1,6 @@
 import { SettingOutlined } from '@ant-design/icons'
 import type { ApiPromise } from '@polkadot/api'
-import { Alert, Card, ConfigProvider, InputNumber, Space, Spin, Typography, theme } from 'antd'
+import { Alert, Button, Card, ConfigProvider, Form, Input, InputNumber, Progress, Radio, Space, Typography, theme } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RuntimeDiffViewer, palletDiffToState } from './RuntimeDiffViewer'
 import { comparePallets, connect, fetchUpgradesWithCache, getChainInfo } from './useRuntimeUpgrades'
@@ -8,6 +8,7 @@ import type { ChainInfo, PalletDiff, RuntimeUpgrade } from './useRuntimeUpgrades
 
 const TESTNET_WS = 'wss://test.chain.opentensor.ai'
 const MAINNET_WS = 'wss://bittensor-finney.api.onfinality.io/public-ws'
+const DEFAULT_DAYS = 14
 
 function formatDate(ts: number): string {
   const d = new Date(ts)
@@ -34,9 +35,129 @@ const TICK_COLOR = 'rgba(255,255,255,0.25)'
 const TESTNET_COLOR = '#fa8c16'
 const MAINNET_COLOR = '#1677ff'
 type ChainSide = 'tn' | 'mn'
+type StartupMode = 'subtensor' | 'custom'
+type ScanConfig = {
+  mode: StartupMode
+  days: number
+  testnetRpc: string
+  mainnetRpc: string
+}
 type SelectedUpgrade = {
   chain: ChainSide
   upgrade: RuntimeUpgrade
+}
+
+function normalizeWsUrl(value?: string): string {
+  return value?.trim() ?? ''
+}
+
+function isValidWsUrl(value: string): boolean {
+  return value.startsWith('ws://') || value.startsWith('wss://')
+}
+
+function singleRpcLabel(rpc: string): string {
+  if (rpc === TESTNET_WS) return 'Testnet'
+  if (rpc === MAINNET_WS) return 'Mainnet'
+  return 'Custom chain'
+}
+
+function StartupConfig({
+  initialConfig,
+  loading,
+  onStart,
+}: {
+  initialConfig: ScanConfig
+  loading: boolean
+  onStart: (config: ScanConfig) => void
+}) {
+  const [form] = Form.useForm<ScanConfig>()
+  const mode = Form.useWatch('mode', form) ?? initialConfig.mode
+
+  const handleFinish = (values: ScanConfig) => {
+    const mainnetRpc = normalizeWsUrl(values.mainnetRpc)
+    const testnetRpc = values.mode === 'custom' ? '' : normalizeWsUrl(values.testnetRpc)
+    onStart({
+      mode: values.mode,
+      days: values.days ?? DEFAULT_DAYS,
+      testnetRpc,
+      mainnetRpc,
+    })
+  }
+
+  const handleValuesChange = (changed: Partial<ScanConfig>) => {
+    if (changed.mode === 'custom') {
+      form.setFieldsValue({ testnetRpc: '', mainnetRpc: '' })
+    }
+    if (changed.mode === 'subtensor') {
+      form.setFieldsValue({ testnetRpc: TESTNET_WS, mainnetRpc: MAINNET_WS })
+    }
+  }
+
+  return (
+    <Card size="small" title="Startup Config" style={{ marginBottom: 16 }}>
+      <Form
+        form={form}
+        layout="vertical"
+        initialValues={initialConfig}
+        onFinish={handleFinish}
+        onValuesChange={handleValuesChange}
+        requiredMark={false}
+      >
+        <Form.Item name="mode" label="Chain">
+          <Radio.Group>
+            <Radio.Button value="subtensor">Subtensor</Radio.Button>
+            <Radio.Button value="custom">Single RPC</Radio.Button>
+          </Radio.Group>
+        </Form.Item>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+          <Form.Item name="days" label="Days" rules={[{ required: true, message: 'Enter a scan window' }]}>
+            <InputNumber min={1} max={365} style={{ width: '100%' }} />
+          </Form.Item>
+
+          {mode !== 'custom' && (
+            <Form.Item
+              name="testnetRpc"
+              label="Testnet RPC"
+              rules={[
+                { required: true, message: 'Enter the testnet RPC' },
+                {
+                  validator: async (_, value) => {
+                    const url = normalizeWsUrl(value)
+                    if (!url || isValidWsUrl(url)) return
+                    throw new Error('Use a ws:// or wss:// URL')
+                  },
+                },
+              ]}
+            >
+              <Input placeholder={TESTNET_WS} />
+            </Form.Item>
+          )}
+
+          <Form.Item
+            name="mainnetRpc"
+            label={mode === 'custom' ? 'RPC' : 'Mainnet RPC'}
+            rules={[
+              { required: true, message: mode === 'custom' ? 'Enter the RPC' : 'Enter the mainnet RPC' },
+              {
+                validator: async (_, value) => {
+                  const url = normalizeWsUrl(value)
+                  if (!url || isValidWsUrl(url)) return
+                  throw new Error('Use a ws:// or wss:// URL')
+                },
+              },
+            ]}
+          >
+            <Input placeholder={mode === 'custom' ? 'wss://...' : MAINNET_WS} />
+          </Form.Item>
+        </div>
+
+        <Button type="primary" htmlType="submit" loading={loading}>
+          Start scan
+        </Button>
+      </Form>
+    </Card>
+  )
 }
 
 function CombinedTimeline({
@@ -46,6 +167,10 @@ function CombinedTimeline({
   days,
   testnetApi,
   mainnetApi,
+  testnetLabel = 'Testnet',
+  mainnetLabel = 'Mainnet',
+  testnetProgress,
+  mainnetProgress,
 }: {
   testnet: RuntimeUpgrade[]
   mainnet: RuntimeUpgrade[]
@@ -53,6 +178,10 @@ function CombinedTimeline({
   days: number
   testnetApi?: ApiPromise
   mainnetApi?: ApiPromise
+  testnetLabel?: string
+  mainnetLabel?: string
+  testnetProgress?: number
+  mainnetProgress?: number
 }) {
   const now = Date.now()
   const rangeMs = days * 86400000
@@ -197,13 +326,26 @@ function CombinedTimeline({
   }, [selected, testnetApi, mainnetApi])
 
   if (loading) {
-    return (
-      <div style={{ textAlign: 'center', padding: 16 }}>
-        <Spin tip="Scanning runtime upgrades..." />
-        <div style={{ marginTop: 8 }}>
+    const renderProgress = (label: string, progress?: number) => (
+      <div style={{ textAlign: 'left' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginBottom: 2 }}>
+          <Typography.Text style={{ fontSize: 12 }}>{label}</Typography.Text>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            Scanning testnet & mainnet in parallel
+            {progress === undefined ? 'Preparing scan...' : `Scanning blocks, about ${progress}%`}
           </Typography.Text>
+        </div>
+        <Progress percent={progress ?? 0} size="small" status="active" showInfo={false} />
+      </div>
+    )
+
+    return (
+      <div style={{ padding: '8px 4px 12px' }}>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          Runtime scan in progress
+        </Typography.Text>
+        <div style={{ display: 'grid', gap: 10, marginTop: 10 }}>
+          {testnetApi && renderProgress(testnetLabel, testnetProgress)}
+          {renderProgress(mainnetLabel, mainnetProgress)}
         </div>
       </div>
     )
@@ -213,7 +355,13 @@ function CombinedTimeline({
   const hasMn = mainnet.length > 0
 
   if (!hasTn && !hasMn) {
-    return <Typography.Text type="secondary">No runtime upgrades found in this period on either chain.</Typography.Text>
+    return (
+      <Typography.Text type="secondary">
+        {testnetApi
+          ? `No runtime upgrades found in this period on ${testnetLabel} or ${mainnetLabel}.`
+          : `No runtime upgrades found in this period on ${mainnetLabel}.`}
+      </Typography.Text>
+    )
   }
 
   const renderMarker = (upgrade: RuntimeUpgrade, color: string, above: boolean, chain: ChainSide) => {
@@ -418,13 +566,15 @@ function CombinedTimeline({
 
         {/* Legend */}
         <div style={{ position: 'absolute', right: 12, top: 0, display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-          <Space size={4}>
-            <div style={{ width: 10, height: 10, borderRadius: '50%', background: TESTNET_COLOR }} />
-            <Typography.Text style={{ fontSize: 12 }}>Testnet</Typography.Text>
-          </Space>
+          {testnetApi && (
+            <Space size={4}>
+              <div style={{ width: 10, height: 10, borderRadius: '50%', background: TESTNET_COLOR }} />
+              <Typography.Text style={{ fontSize: 12 }}>{testnetLabel}</Typography.Text>
+            </Space>
+          )}
           <Space size={4}>
             <div style={{ width: 10, height: 10, borderRadius: '50%', background: MAINNET_COLOR }} />
-            <Typography.Text style={{ fontSize: 12 }}>Mainnet</Typography.Text>
+            <Typography.Text style={{ fontSize: 12 }}>{mainnetLabel}</Typography.Text>
           </Space>
           <Space size={4}>
             <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#49aa19' }} />
@@ -588,12 +738,23 @@ function CombinedTimeline({
 }
 
 function App() {
-  const [days, setDays] = useState(14)
+  const defaultConfig = useMemo<ScanConfig>(
+    () => ({
+      mode: 'subtensor',
+      days: DEFAULT_DAYS,
+      testnetRpc: TESTNET_WS,
+      mainnetRpc: MAINNET_WS,
+    }),
+    [],
+  )
+  const [startupConfig, setStartupConfig] = useState<ScanConfig>(defaultConfig)
+  const [activeConfig, setActiveConfig] = useState<ScanConfig>()
+  const [days, setDays] = useState(DEFAULT_DAYS)
   const [testnetApi, setTestnetApi] = useState<ApiPromise>()
   const [mainnetApi, setMainnetApi] = useState<ApiPromise>()
   const [testnetInfo, setTestnetInfo] = useState<ChainInfo>()
   const [mainnetInfo, setMainnetInfo] = useState<ChainInfo>()
-  const [connecting, setConnecting] = useState(true)
+  const [connecting, setConnecting] = useState(false)
   const [connectError, setConnectError] = useState<string>()
   const [testnetUpgrades, setTestnetUpgrades] = useState<RuntimeUpgrade[]>([])
   const [mainnetUpgrades, setMainnetUpgrades] = useState<RuntimeUpgrade[]>([])
@@ -601,66 +762,49 @@ function App() {
   const [mainnetPruned, setMainnetPruned] = useState(false)
   const [testnetLoading, setTestnetLoading] = useState(false)
   const [mainnetLoading, setMainnetLoading] = useState(false)
+  const [testnetProgress, setTestnetProgress] = useState<number>()
+  const [mainnetProgress, setMainnetProgress] = useState<number>()
   const [testnetError, setTestnetError] = useState<string>()
   const [mainnetError, setMainnetError] = useState<string>()
   const fetchSeqRef = useRef(0)
+  const activeApisRef = useRef<ApiPromise[]>([])
 
   useEffect(() => {
-    let cancelled = false
-    let apis: ApiPromise[] = []
-
-    async function init() {
-      try {
-        const [tnApi, mnApi] = await Promise.all([connect(TESTNET_WS), connect(MAINNET_WS)])
-        apis = [tnApi, mnApi]
-        if (cancelled) {
-          await Promise.allSettled(apis.map((api) => api.disconnect()))
-          return
-        }
-        setTestnetApi(tnApi)
-        setMainnetApi(mnApi)
-
-        const [tnInfo, mnInfo] = await Promise.all([getChainInfo(tnApi), getChainInfo(mnApi)])
-        if (!cancelled) {
-          setTestnetInfo(tnInfo)
-          setMainnetInfo(mnInfo)
-          setConnecting(false)
-        }
-      } catch (err: any) {
-        if (!cancelled) {
-          setConnectError(err.message || 'Failed to connect')
-          setConnecting(false)
-        }
-      }
-    }
-
-    init()
     return () => {
-      cancelled = true
-      void Promise.allSettled(apis.map((api) => api.disconnect()))
+      void Promise.allSettled(activeApisRef.current.map((api) => api.disconnect()))
     }
   }, [])
 
-  const fetchUpgrades = useCallback(async () => {
-    if (!testnetApi || !mainnetApi) return
-
-    setTestnetLoading(true)
+  const runScan = useCallback(async (config: ScanConfig, requestId: number, tnApi: ApiPromise | undefined, mnApi: ApiPromise) => {
+    setTestnetLoading(!!tnApi)
     setMainnetLoading(true)
+    setTestnetProgress(tnApi ? 0 : undefined)
+    setMainnetProgress(0)
     setTestnetError(undefined)
     setMainnetError(undefined)
-    const requestId = ++fetchSeqRef.current
+    setTestnetUpgrades([])
+    setMainnetUpgrades([])
+    setTestnetPruned(false)
+    setMainnetPruned(false)
 
     const [tnResult, mnResult] = await Promise.allSettled([
-      fetchUpgradesWithCache(testnetApi, TESTNET_WS, days),
-      fetchUpgradesWithCache(mainnetApi, MAINNET_WS, days),
+      tnApi
+        ? fetchUpgradesWithCache(tnApi, config.testnetRpc, config.days, (progress) => {
+            if (requestId === fetchSeqRef.current) setTestnetProgress(progress)
+          })
+        : Promise.resolve(null),
+      fetchUpgradesWithCache(mnApi, config.mainnetRpc, config.days, (progress) => {
+        if (requestId === fetchSeqRef.current) setMainnetProgress(progress)
+      }),
     ])
 
     if (requestId !== fetchSeqRef.current) return
 
-    if (tnResult.status === 'fulfilled') {
+    if (tnResult.status === 'fulfilled' && tnResult.value) {
       setTestnetUpgrades(tnResult.value.upgrades)
       setTestnetPruned(tnResult.value.statePruned)
-    } else {
+      setTestnetProgress(100)
+    } else if (tnResult.status === 'rejected') {
       setTestnetError(tnResult.reason?.message || 'Failed to fetch testnet upgrades')
     }
     setTestnetLoading(false)
@@ -668,15 +812,104 @@ function App() {
     if (mnResult.status === 'fulfilled') {
       setMainnetUpgrades(mnResult.value.upgrades)
       setMainnetPruned(mnResult.value.statePruned)
+      setMainnetProgress(100)
     } else {
-      setMainnetError(mnResult.reason?.message || 'Failed to fetch mainnet upgrades')
+      setMainnetError(mnResult.reason?.message || `Failed to fetch ${config.mode === 'custom' ? 'single RPC' : 'mainnet'} upgrades`)
     }
     setMainnetLoading(false)
-  }, [testnetApi, mainnetApi, days])
+  }, [])
 
-  useEffect(() => {
-    fetchUpgrades()
-  }, [fetchUpgrades])
+  const handleStart = useCallback(
+    async (config: ScanConfig) => {
+      const requestId = ++fetchSeqRef.current
+      setStartupConfig(config)
+      setActiveConfig(config)
+      setDays(config.days)
+      setConnecting(true)
+      setConnectError(undefined)
+      setTestnetApi(undefined)
+      setMainnetApi(undefined)
+      setTestnetInfo(undefined)
+      setMainnetInfo(undefined)
+      setTestnetUpgrades([])
+      setMainnetUpgrades([])
+      setTestnetPruned(false)
+      setMainnetPruned(false)
+      setTestnetLoading(false)
+      setMainnetLoading(false)
+      setTestnetProgress(undefined)
+      setMainnetProgress(undefined)
+      setTestnetError(undefined)
+      setMainnetError(undefined)
+
+      const previousApis = activeApisRef.current
+      activeApisRef.current = []
+      await Promise.allSettled(previousApis.map((api) => api.disconnect()))
+
+      const testnetRpc = config.mode === 'custom' ? '' : config.testnetRpc
+      const mainnetRpc = config.mainnetRpc
+      let nextApis: ApiPromise[] = []
+
+      try {
+        const [tnConnection, mnConnection] = await Promise.allSettled([
+          testnetRpc ? connect(testnetRpc) : Promise.resolve(undefined),
+          connect(mainnetRpc),
+        ])
+        nextApis = [
+          tnConnection.status === 'fulfilled' ? tnConnection.value : undefined,
+          mnConnection.status === 'fulfilled' ? mnConnection.value : undefined,
+        ].filter((api): api is ApiPromise => Boolean(api))
+
+        if (tnConnection.status === 'rejected') {
+          throw new Error(tnConnection.reason?.message || 'Failed to connect testnet')
+        }
+        if (mnConnection.status === 'rejected') {
+          throw new Error(mnConnection.reason?.message || `Failed to connect ${config.mode === 'custom' ? 'single RPC' : 'mainnet'}`)
+        }
+
+        const tnApi = tnConnection.value
+        const mnApi = mnConnection.value
+
+        if (requestId !== fetchSeqRef.current) {
+          await Promise.allSettled(nextApis.map((api) => api.disconnect()))
+          return
+        }
+
+        const [tnInfo, mnInfo] = await Promise.all([tnApi ? getChainInfo(tnApi) : Promise.resolve(undefined), getChainInfo(mnApi)])
+
+        if (requestId !== fetchSeqRef.current) {
+          await Promise.allSettled(nextApis.map((api) => api.disconnect()))
+          return
+        }
+
+        activeApisRef.current = nextApis
+        setTestnetApi(tnApi)
+        setMainnetApi(mnApi)
+        setTestnetInfo(tnInfo)
+        setMainnetInfo(mnInfo)
+        setConnecting(false)
+
+        await runScan({ ...config, testnetRpc, mainnetRpc }, requestId, tnApi, mnApi)
+      } catch (err: any) {
+        if (requestId !== fetchSeqRef.current) return
+        await Promise.allSettled(nextApis.map((api) => api.disconnect()))
+        activeApisRef.current = []
+        setConnectError(err.message || 'Failed to connect')
+        setConnecting(false)
+        setTestnetLoading(false)
+        setMainnetLoading(false)
+        setTestnetProgress(undefined)
+        setMainnetProgress(undefined)
+      }
+    },
+    [runScan],
+  )
+
+  const isBusy = connecting || testnetLoading || mainnetLoading
+  const hasStarted = Boolean(activeConfig)
+  const testnetLabel = activeConfig?.mode === 'custom' ? '' : 'Testnet'
+  const mainnetLabel = activeConfig?.mode === 'custom' ? singleRpcLabel(activeConfig.mainnetRpc) : 'Mainnet'
+  const activeTitle = activeConfig?.mode === 'custom' ? mainnetLabel : 'Testnet & Mainnet'
 
   return (
     <ConfigProvider
@@ -688,46 +921,46 @@ function App() {
       }}
     >
       <div style={{ maxWidth: 860, margin: '0 auto', padding: '32px 24px' }}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginBottom: 24,
-            flexWrap: 'wrap',
-            gap: 8,
-          }}
-        >
+        <div style={{ marginBottom: 24 }}>
           <Typography.Title level={3} style={{ margin: 0 }}>
             Subtensor Runtime Upgrade Tracker
           </Typography.Title>
-          <Space>
-            <Typography.Text>Show last</Typography.Text>
-            <InputNumber min={1} max={365} value={days} onChange={(v) => v && setDays(v)} style={{ width: 80 }} />
-            <Typography.Text>days</Typography.Text>
-          </Space>
         </div>
 
+        <StartupConfig initialConfig={startupConfig} loading={isBusy} onStart={handleStart} />
+
         {connecting && (
-          <div style={{ textAlign: 'center', padding: 48 }}>
-            <Spin tip="Connecting to Subtensor chains..." size="large">
-              <div style={{ padding: 50 }} />
-            </Spin>
+          <div style={{ padding: '8px 4px 20px' }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              Connecting RPCs
+            </Typography.Text>
+            <div style={{ marginTop: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginBottom: 2 }}>
+                <Typography.Text style={{ fontSize: 12 }}>
+                  {activeConfig?.mode === 'custom' ? mainnetLabel : 'Testnet and Mainnet'}
+                </Typography.Text>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  Opening websocket connections...
+                </Typography.Text>
+              </div>
+              <Progress percent={15} size="small" status="active" showInfo={false} />
+            </div>
           </div>
         )}
 
         {connectError && <Alert type="error" message="Connection Error" description={connectError} showIcon style={{ marginBottom: 16 }} />}
 
-        {!connecting && (
+        {!connecting && hasStarted && (
           <Card
             size="small"
             title={
               <Space wrap>
                 <SettingOutlined />
-                <span>Testnet & Mainnet</span>
+                <span>{activeTitle}</span>
                 <Typography.Text type="secondary" style={{ fontSize: 13 }}>
                   {testnetInfo && `· Testnet · Block #${testnetInfo.block.toLocaleString()} · Spec v${testnetInfo.specVersion}`}
-                  {mainnetInfo && `  ‖  Mainnet · Block #${mainnetInfo.block.toLocaleString()} · Spec v${mainnetInfo.specVersion}`}
+                  {mainnetInfo &&
+                    `${testnetInfo ? '  ‖  ' : '· '}${mainnetLabel} · Block #${mainnetInfo.block.toLocaleString()} · Spec v${mainnetInfo.specVersion}`}
                 </Typography.Text>
               </Space>
             }
@@ -735,12 +968,12 @@ function App() {
               <Space size={16}>
                 {testnetUpgrades.length > 0 && (
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    Testnet: {formatRelative(testnetUpgrades[0].timestamp)}
+                    {testnetLabel}: {formatRelative(testnetUpgrades[0].timestamp)}
                   </Typography.Text>
                 )}
                 {mainnetUpgrades.length > 0 && (
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    Mainnet: {formatRelative(mainnetUpgrades[0].timestamp)}
+                    {mainnetLabel}: {formatRelative(mainnetUpgrades[0].timestamp)}
                   </Typography.Text>
                 )}
               </Space>
@@ -748,8 +981,8 @@ function App() {
           >
             {(testnetError || mainnetError) && (
               <>
-                {testnetError && <Alert type="error" message={`Testnet: ${testnetError}`} showIcon style={{ marginBottom: 8 }} />}
-                {mainnetError && <Alert type="error" message={`Mainnet: ${mainnetError}`} showIcon style={{ marginBottom: 8 }} />}
+                {testnetError && <Alert type="error" message={`${testnetLabel}: ${testnetError}`} showIcon style={{ marginBottom: 8 }} />}
+                {mainnetError && <Alert type="error" message={`${mainnetLabel}: ${mainnetError}`} showIcon style={{ marginBottom: 8 }} />}
               </>
             )}
             {(testnetPruned || mainnetPruned) && (
@@ -767,6 +1000,10 @@ function App() {
               days={days}
               testnetApi={testnetApi}
               mainnetApi={mainnetApi}
+              testnetLabel={testnetLabel}
+              mainnetLabel={mainnetLabel}
+              testnetProgress={testnetProgress}
+              mainnetProgress={mainnetProgress}
             />
           </Card>
         )}
