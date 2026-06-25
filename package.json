@@ -1,0 +1,38 @@
+{
+  "name": "subtensor-runtime-tracker",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "bunx --bun vite",
+    "build": "bunx --bun vite build",
+    "build-safe": "tsc && bunx --bun vite build",
+    "preview": "bunx --bun vite preview",
+    "lint": "biome check .",
+    "fix": "biome check --write",
+    "check": "tsc --noEmit && biome check",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@ant-design/icons": "^5.6.1",
+    "@polkadot/api": "15.8.1",
+    "@rehooks/local-storage": "^2.4.5",
+    "antd": "^5.24.4",
+    "jsondiffpatch": "^0.7.6",
+    "lodash": "^4.18.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-json-tree": "0.19.0",
+    "styled-components": "^6.4.2"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/lodash": "^4.17.24",
+    "@types/react": "^18.3.19",
+    "@types/react-dom": "^18.3.5",
+    "@types/styled-components": "^5.1.36",
+    "@vitejs/plugin-react-swc": "^3.8.1",
+    "typescript": "^5.8.2",
+    "vite": "^5.4.14"
+  }
+}
