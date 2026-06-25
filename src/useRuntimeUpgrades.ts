@@ -94,6 +94,10 @@ function isPrunedError(err: unknown): boolean {
   return msg.includes('State already discarded') || msg.includes('unknown Block')
 }
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
 export async function findUpgrades(api: ApiPromise, daysBack: number, onProgress?: (progress: number) => void): Promise<UpgradeResult> {
   const hashCache = new Map<number, string>()
   let statePruned = false
@@ -140,7 +144,12 @@ export async function findUpgrades(api: ApiPromise, daysBack: number, onProgress
   const boundaries: { block: number; hex: string }[] = []
 
   const report = () => {
-    if (onProgress) onProgress(Math.min(100, Math.round((resolvedBlocks / totalRange) * 100)))
+    if (!onProgress) return
+    if (totalRange <= 0) {
+      onProgress(100)
+      return
+    }
+    onProgress(Math.min(100, Math.round((resolvedBlocks / totalRange) * 100)))
   }
 
   const walk = async (low: number, high: number, lowHex: string, highHex: string): Promise<void> => {
@@ -238,8 +247,8 @@ export async function findUpgrades(api: ApiPromise, daysBack: number, onProgress
       if (addedCount > 0 && removedCount > 0) changeType = 'both'
       else if (addedCount > 0) changeType = 'added'
       else if (removedCount > 0) changeType = 'removed'
-    } catch {
-      // keep fallbacks
+    } catch (err) {
+      throw new Error(`Failed to read runtime upgrade details at block ${b.block}: ${errorMessage(err)}`)
     }
     upgrades.push({ block: b.block, timestamp, specVersion, specName, metadata, changeType })
   }
@@ -304,7 +313,7 @@ export interface PalletDiff {
   removedExtrinsics: string[]
 }
 
-export async function comparePallets(api: ApiPromise, block: number, newMeta?: any): Promise<PalletDiff | null> {
+export async function comparePallets(api: ApiPromise, block: number, newMeta?: any): Promise<PalletDiff> {
   try {
     const [newHash, oldHash] = await Promise.all([api.rpc.chain.getBlockHash(block), api.rpc.chain.getBlockHash(Math.max(0, block - 1))])
 
@@ -424,7 +433,7 @@ export async function comparePallets(api: ApiPromise, block: number, newMeta?: a
       addedExtrinsics: newExt.filter((e) => !oldExtSet.has(e)),
       removedExtrinsics: oldExt.filter((e) => !newExtSet.has(e)),
     }
-  } catch {
-    return null
+  } catch (err) {
+    throw new Error(`Failed to compare pallets at block ${block}: ${errorMessage(err)}`)
   }
 }

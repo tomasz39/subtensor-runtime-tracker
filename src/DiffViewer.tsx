@@ -20,7 +20,13 @@ const expandFirstLevel = (_keyName: any, _data: any, level: number) => level <= 
 function stringifyAndShrink(val: any) {
   if (val == null) return 'null'
   if (typeof val === 'string') return val
-  return JSON.stringify(val, null, 1)
+  return JSON.stringify(val, (_key, value) => (typeof value === 'bigint' ? value.toString() : value), 1) ?? String(val)
+}
+
+function formatBigIntDelta(value: bigint) {
+  const sign = value > 0n ? '+' : value < 0n ? '-' : ''
+  const absValue = value < 0n ? -value : value
+  return `${sign}${absValue.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`
 }
 
 function prepareDelta(value: any) {
@@ -209,10 +215,7 @@ const DiffViewer: React.FC<DiffViewerProps> = ({ oldState, delta, newState, even
         return delta
       case ViewMode.Events: {
         if (eventsUseDelta) {
-          // TODO: this way makes events look a bit ugly because they are encoded as a string, not an object, so
-          // you see phase:
-          // { "phase": "{\"ApplyExtrinsic\":\"4\"}",
-          // Maybe a better solution would be to use the regular, non-diff viewer, but manually remove the events based on oldData
+          // Delta events can still render encoded phase payloads; this keeps the view focused on event-only changes.
           const sys = _.get(delta, 'system.events')
           const up = _.get(delta, 'parachainSystem.upwardMessages')
           const dn = _.get(delta, 'dmp.downwardMessageQueues')
@@ -232,12 +235,7 @@ const DiffViewer: React.FC<DiffViewerProps> = ({ oldState, delta, newState, even
           return eventOnlyDelta
         }
 
-        // unchanged non-delta Events view
-        const events = _.get(newState, 'system.events')?.map((e: any) => ({
-          phase: typeof e.phase === 'string' ? e.phase : JSON.stringify(e.phase),
-          kind: `${e.event.section}.${e.event.method}`,
-          data: e.event.data,
-        }))
+        const events = _.get(newState, 'system.events')?.map(prettyEvent)
         const upwardMessages = _.get(newState, 'parachainSystem.upwardMessages')
         const downwardMessages = _.get(newState, 'dmp.downwardMessageQueues')
         const horizontalMessages = _.get(newState, 'parachainSystem.hrmpOutboundMessages')
@@ -284,12 +282,7 @@ const DiffViewer: React.FC<DiffViewerProps> = ({ oldState, delta, newState, even
           const newValue = toBigInt(v[1])
           if (oldValue > 0n && newValue > 0n) {
             const d = newValue - oldValue
-            return (
-              <span className="delta">
-                {d > 0n ? '+' : ''}
-                {Number(d).toLocaleString()}
-              </span>
-            )
+            return <span className="delta">{formatBigIntDelta(d)}</span>
           }
         }
       }

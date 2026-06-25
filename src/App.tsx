@@ -33,6 +33,11 @@ const LINE_COLOR = 'rgba(255,255,255,0.15)'
 const TICK_COLOR = 'rgba(255,255,255,0.25)'
 const TESTNET_COLOR = '#fa8c16'
 const MAINNET_COLOR = '#1677ff'
+type ChainSide = 'tn' | 'mn'
+type SelectedUpgrade = {
+  chain: ChainSide
+  upgrade: RuntimeUpgrade
+}
 
 function CombinedTimeline({
   testnet,
@@ -53,18 +58,19 @@ function CombinedTimeline({
   const rangeMs = days * 86400000
   const startMs = now - rangeMs
 
-  const [selected, setSelected] = useState<RuntimeUpgrade | null>(null)
+  const [selected, setSelected] = useState<SelectedUpgrade | null>(null)
   const [cursorPct, setCursorPct] = useState<number | null>(null)
   const [cursorTs, setCursorTs] = useState<number | null>(null)
   const [hoverSide, setHoverSide] = useState<'tn' | 'mn' | null>(null)
   const [palletDiff, setPalletDiff] = useState<PalletDiff | null>(null)
+  const [palletError, setPalletError] = useState<string>()
   const [palletLoading, setPalletLoading] = useState(false)
 
   const timelineRef = useRef<HTMLDivElement>(null)
   const lineRef = useRef<HTMLDivElement>(null)
 
   const dateMarkers = useMemo(() => {
-    const count = Math.min(days, 14)
+    const count = Math.max(2, Math.min(days, 14))
     const step = rangeMs / (count - 1)
     return Array.from({ length: count }, (_, i) => {
       const ts = startMs + i * step
@@ -104,13 +110,18 @@ function CombinedTimeline({
   const hoveredTn = cursorTs !== null && hoverSide === 'tn' ? findSegment(tnSegments, cursorTs) : null
   const hoveredMn = cursorTs !== null && hoverSide === 'mn' ? findSegment(mnSegments, cursorTs) : null
 
+  useEffect(() => {
+    if (!selected) return
+    const upgrades = selected.chain === 'tn' ? testnet : mainnet
+    if (!upgrades.some((u) => u.block === selected.upgrade.block)) setSelected(null)
+  }, [selected, testnet, mainnet])
+
   const selectedSegment = useMemo(() => {
     if (!selected) return null
-    const isTn = testnet.some((u) => u.block === selected.block)
-    const segs = isTn ? tnSegments : mnSegments
-    const midTs = selected.timestamp + 1 // use a ts just after the upgrade to find its segment
+    const segs = selected.chain === 'tn' ? tnSegments : mnSegments
+    const midTs = selected.upgrade.timestamp + 1 // use a ts just after the upgrade to find its segment
     return findSegment(segs, midTs)
-  }, [selected, testnet, tnSegments, mnSegments, findSegment])
+  }, [selected, tnSegments, mnSegments, findSegment])
 
   const handleMouseMove = useCallback(
     (e: React.MouseEvent) => {
@@ -144,26 +155,46 @@ function CombinedTimeline({
     const segs = hoverSide === 'tn' ? tnSegments : mnSegments
     const seg = findSegment(segs, cursorTs)
     if (seg?.upgrade) {
-      setSelected(selected?.block === seg.upgrade.block ? null : seg.upgrade)
+      setSelected(
+        selected?.chain === hoverSide && selected.upgrade.block === seg.upgrade.block ? null : { chain: hoverSide, upgrade: seg.upgrade },
+      )
     }
   }, [cursorTs, hoverSide, tnSegments, mnSegments, selected, findSegment])
 
   useEffect(() => {
     if (!selected) {
       setPalletDiff(null)
+      setPalletError(undefined)
       return
     }
-    const isTn = testnet.some((u) => u.block === selected.block)
-    const api = isTn ? testnetApi : mainnetApi
-    if (!api) return
+    let cancelled = false
+    const api = selected.chain === 'tn' ? testnetApi : mainnetApi
+    if (!api) {
+      setPalletLoading(false)
+      return
+    }
 
     setPalletLoading(true)
     setPalletDiff(null)
-    comparePallets(api, selected.block, (selected as any).metadata).then((diff) => {
-      setPalletDiff(diff)
-      setPalletLoading(false)
-    })
-  }, [selected, testnet, testnetApi, mainnetApi])
+    setPalletError(undefined)
+    comparePallets(api, selected.upgrade.block, selected.upgrade.metadata)
+      .then((diff) => {
+        if (!cancelled) setPalletDiff(diff)
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPalletDiff(null)
+          setPalletError(err instanceof Error ? err.message : String(err))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPalletLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [selected, testnetApi, mainnetApi])
 
   if (loading) {
     return (
@@ -185,9 +216,9 @@ function CombinedTimeline({
     return <Typography.Text type="secondary">No runtime upgrades found in this period on either chain.</Typography.Text>
   }
 
-  const renderMarker = (upgrade: RuntimeUpgrade, color: string, above: boolean) => {
+  const renderMarker = (upgrade: RuntimeUpgrade, color: string, above: boolean, chain: ChainSide) => {
     const pos = ((upgrade.timestamp - startMs) / rangeMs) * 100
-    const isSel = selected?.block === upgrade.block
+    const isSel = selected?.chain === chain && selected.upgrade.block === upgrade.block
     const ct = (upgrade as any).changeType
     const changeColor = ct === 'both' ? '#fa8c16' : ct === 'added' ? '#49aa19' : ct === 'removed' ? '#ff4d4f' : color
 
@@ -233,7 +264,7 @@ function CombinedTimeline({
           }}
           onClick={(e) => {
             e.stopPropagation()
-            setSelected(isSel ? null : upgrade)
+            setSelected(isSel ? null : { chain, upgrade })
           }}
           tabIndex={0}
         >
@@ -275,8 +306,8 @@ function CombinedTimeline({
                   position: 'absolute',
                   left: `${((selectedSegment.start - startMs) / rangeMs) * 100}%`,
                   width: `${((selectedSegment.end - selectedSegment.start) / rangeMs) * 100}%`,
-                  top: testnet.some((u) => u.block === selected?.block) ? 0 : '50%',
-                  bottom: testnet.some((u) => u.block === selected?.block) ? '50%' : 0,
+                  top: selected?.chain === 'tn' ? 0 : '50%',
+                  bottom: selected?.chain === 'tn' ? '50%' : 0,
                   background: 'rgba(255,255,255,0.04)',
                   borderLeft: '1px solid rgba(255,255,255,0.12)',
                   borderRight: '1px solid rgba(255,255,255,0.12)',
@@ -316,7 +347,9 @@ function CombinedTimeline({
         )}
 
         {/* Testnet dots above the line */}
-        <div style={{ position: 'relative', height: 0, margin: '0 12px' }}>{testnet.map((u) => renderMarker(u, TESTNET_COLOR, true))}</div>
+        <div style={{ position: 'relative', height: 0, margin: '0 12px' }}>
+          {testnet.map((u) => renderMarker(u, TESTNET_COLOR, true, 'tn'))}
+        </div>
 
         {/* Horizontal line + cursor indicator */}
         <div ref={lineRef} style={{ position: 'relative', height: 2, background: LINE_COLOR, margin: '0 12px' }}>
@@ -345,7 +378,9 @@ function CombinedTimeline({
         </div>
 
         {/* Mainnet dots below the line */}
-        <div style={{ position: 'relative', height: 0, margin: '0 12px' }}>{mainnet.map((u) => renderMarker(u, MAINNET_COLOR, false))}</div>
+        <div style={{ position: 'relative', height: 0, margin: '0 12px' }}>
+          {mainnet.map((u) => renderMarker(u, MAINNET_COLOR, false, 'mn'))}
+        </div>
 
         {/* Date tick marks */}
         <div style={{ position: 'relative', margin: '0 12px' }}>
@@ -417,10 +452,10 @@ function CombinedTimeline({
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
             <div>
               <Typography.Text strong style={{ fontSize: 16 }}>
-                Spec v{selected.specVersion}
+                Spec v{selected.upgrade.specVersion}
               </Typography.Text>
               <Typography.Text type="secondary" style={{ marginLeft: 8 }}>
-                {selected.specName}
+                {selected.upgrade.specName}
               </Typography.Text>
             </div>
             <Typography.Text type="secondary" style={{ fontSize: 12, cursor: 'pointer' }} onClick={() => setSelected(null)}>
@@ -433,21 +468,21 @@ function CombinedTimeline({
                 Block
               </Typography.Text>
               <br />
-              <Typography.Text style={{ fontSize: 13 }}>#{selected.block.toLocaleString()}</Typography.Text>
+              <Typography.Text style={{ fontSize: 13 }}>#{selected.upgrade.block.toLocaleString()}</Typography.Text>
             </div>
             <div>
               <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                 Date
               </Typography.Text>
               <br />
-              <Typography.Text style={{ fontSize: 13 }}>{formatFullDate(selected.timestamp)}</Typography.Text>
+              <Typography.Text style={{ fontSize: 13 }}>{formatFullDate(selected.upgrade.timestamp)}</Typography.Text>
             </div>
             <div>
               <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                 When
               </Typography.Text>
               <br />
-              <Typography.Text style={{ fontSize: 13 }}>{formatRelative(selected.timestamp)}</Typography.Text>
+              <Typography.Text style={{ fontSize: 13 }}>{formatRelative(selected.upgrade.timestamp)}</Typography.Text>
             </div>
           </div>
           {palletLoading && (
@@ -456,6 +491,9 @@ function CombinedTimeline({
                 Loading pallet diff...
               </Typography.Text>
             </div>
+          )}
+          {palletError && (
+            <Alert type="error" message="Pallet diff unavailable" description={palletError} showIcon style={{ marginTop: 8 }} />
           )}
           {palletDiff && (
             <div style={{ marginTop: 8 }}>
@@ -470,7 +508,10 @@ function CombinedTimeline({
                 {palletDiff.added.length > 0 && (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 2 }}>
                     {palletDiff.added.map((p) => (
-                      <span key={p.name} style={{ fontSize: 11, padding: '1px 6px', borderRadius: 3, background: 'rgba(73,170,25,0.15)', color: '#73d13d' }}>
+                      <span
+                        key={p.name}
+                        style={{ fontSize: 11, padding: '1px 6px', borderRadius: 3, background: 'rgba(73,170,25,0.15)', color: '#73d13d' }}
+                      >
                         +{p.name}
                       </span>
                     ))}
@@ -479,7 +520,10 @@ function CombinedTimeline({
                 {palletDiff.removed.length > 0 && (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 2 }}>
                     {palletDiff.removed.map((p) => (
-                      <span key={p.name} style={{ fontSize: 11, padding: '1px 6px', borderRadius: 3, background: 'rgba(255,77,79,0.15)', color: '#ff7875' }}>
+                      <span
+                        key={p.name}
+                        style={{ fontSize: 11, padding: '1px 6px', borderRadius: 3, background: 'rgba(255,77,79,0.15)', color: '#ff7875' }}
+                      >
                         −{p.name}
                       </span>
                     ))}
@@ -496,7 +540,10 @@ function CombinedTimeline({
                 {palletDiff.addedExtrinsics.length > 0 && (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 2 }}>
                     {palletDiff.addedExtrinsics.slice(0, 12).map((e) => (
-                      <span key={e} style={{ fontSize: 11, padding: '1px 6px', borderRadius: 3, background: 'rgba(73,170,25,0.15)', color: '#73d13d' }}>
+                      <span
+                        key={e}
+                        style={{ fontSize: 11, padding: '1px 6px', borderRadius: 3, background: 'rgba(73,170,25,0.15)', color: '#73d13d' }}
+                      >
                         +{e}
                       </span>
                     ))}
@@ -508,7 +555,10 @@ function CombinedTimeline({
                 {palletDiff.removedExtrinsics.length > 0 && (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                     {palletDiff.removedExtrinsics.slice(0, 12).map((e) => (
-                      <span key={e} style={{ fontSize: 11, padding: '1px 6px', borderRadius: 3, background: 'rgba(255,77,79,0.15)', color: '#ff7875' }}>
+                      <span
+                        key={e}
+                        style={{ fontSize: 11, padding: '1px 6px', borderRadius: 3, background: 'rgba(255,77,79,0.15)', color: '#ff7875' }}
+                      >
                         −{e}
                       </span>
                     ))}
@@ -520,12 +570,13 @@ function CombinedTimeline({
               </div>
               <RuntimeDiffViewer
                 oldVersion={(() => {
-                  const arr = testnet.some((u) => u.block === selected.block) ? testnet : mainnet
-                  const idx = arr.findIndex((u) => u.block === selected.block)
+                  const arr = selected.chain === 'tn' ? testnet : mainnet
+                  const idx = arr.findIndex((u) => u.block === selected.upgrade.block)
+                  if (idx < 0) return '?'
                   const prev = arr[idx + 1]
                   return prev ? String(prev.specVersion) : '?'
                 })()}
-                newVersion={String(selected.specVersion)}
+                newVersion={String(selected.upgrade.specVersion)}
                 {...palletDiffToState(palletDiff)}
               />
             </div>
@@ -552,14 +603,20 @@ function App() {
   const [mainnetLoading, setMainnetLoading] = useState(false)
   const [testnetError, setTestnetError] = useState<string>()
   const [mainnetError, setMainnetError] = useState<string>()
+  const fetchSeqRef = useRef(0)
 
   useEffect(() => {
     let cancelled = false
+    let apis: ApiPromise[] = []
 
     async function init() {
       try {
         const [tnApi, mnApi] = await Promise.all([connect(TESTNET_WS), connect(MAINNET_WS)])
-        if (cancelled) return
+        apis = [tnApi, mnApi]
+        if (cancelled) {
+          await Promise.allSettled(apis.map((api) => api.disconnect()))
+          return
+        }
         setTestnetApi(tnApi)
         setMainnetApi(mnApi)
 
@@ -580,6 +637,7 @@ function App() {
     init()
     return () => {
       cancelled = true
+      void Promise.allSettled(apis.map((api) => api.disconnect()))
     }
   }, [])
 
@@ -590,11 +648,14 @@ function App() {
     setMainnetLoading(true)
     setTestnetError(undefined)
     setMainnetError(undefined)
+    const requestId = ++fetchSeqRef.current
 
     const [tnResult, mnResult] = await Promise.allSettled([
       fetchUpgradesWithCache(testnetApi, TESTNET_WS, days),
       fetchUpgradesWithCache(mainnetApi, MAINNET_WS, days),
     ])
+
+    if (requestId !== fetchSeqRef.current) return
 
     if (tnResult.status === 'fulfilled') {
       setTestnetUpgrades(tnResult.value.upgrades)
@@ -638,7 +699,7 @@ function App() {
           }}
         >
           <Typography.Title level={3} style={{ margin: 0 }}>
-            Runtime Upgrade Tracker
+            Subtensor Runtime Upgrade Tracker
           </Typography.Title>
           <Space>
             <Typography.Text>Show last</Typography.Text>

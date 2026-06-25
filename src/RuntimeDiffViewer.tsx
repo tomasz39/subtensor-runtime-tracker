@@ -117,8 +117,16 @@ export function RuntimeDiffViewer({ oldVersion, newVersion, oldState, newState }
       </TabBar>
       <div style={{ maxHeight: 400, overflow: 'auto' }}>
         {tab === 'diff' && <DiffViewer oldState={oldState} delta={delta} newState={newState} />}
-        {tab === 'old' && <TreeWrap><JSONTree data={oldState} theme={darkTheme} invertTheme={false} shouldExpandNodeInitially={() => true} /></TreeWrap>}
-        {tab === 'new' && <TreeWrap><JSONTree data={newState} theme={darkTheme} invertTheme={false} shouldExpandNodeInitially={() => true} /></TreeWrap>}
+        {tab === 'old' && (
+          <TreeWrap>
+            <JSONTree data={oldState} theme={darkTheme} invertTheme={false} shouldExpandNodeInitially={() => true} />
+          </TreeWrap>
+        )}
+        {tab === 'new' && (
+          <TreeWrap>
+            <JSONTree data={newState} theme={darkTheme} invertTheme={false} shouldExpandNodeInitially={() => true} />
+          </TreeWrap>
+        )}
       </div>
     </div>
   )
