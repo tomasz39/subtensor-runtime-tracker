@@ -3,6 +3,21 @@ import type { ApiPromise } from '@polkadot/api'
 import { Alert, Button, Card, ConfigProvider, Form, Input, InputNumber, Progress, Radio, Space, Typography, theme } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RuntimeDiffViewer, palletDiffToState } from './RuntimeDiffViewer'
+import {
+  MARKER_LABEL_HEIGHT,
+  MARKER_ROW_HEIGHT,
+  MARKER_STEM_HEIGHT,
+  MARKER_WIDTH,
+  TIMELINE_INSET,
+  TIMELINE_MIN_WIDTH,
+  type TimelineMarker,
+  buildMarkerLayout,
+  changeColor,
+  markerAnchorStyle,
+  markerLabelStyle,
+  markerLaneCount,
+  segmentBounds,
+} from './timelineLayout'
 import { comparePallets, connect, fetchUpgradesWithCache, getChainInfo } from './useRuntimeUpgrades'
 import type { ChainInfo, PalletDiff, RuntimeUpgrade } from './useRuntimeUpgrades'
 
@@ -199,13 +214,21 @@ function CombinedTimeline({
   const lineRef = useRef<HTMLDivElement>(null)
 
   const dateMarkers = useMemo(() => {
-    const count = Math.max(2, Math.min(days, 14))
+    const count = Math.max(2, Math.min(days, 8))
     const step = rangeMs / (count - 1)
     return Array.from({ length: count }, (_, i) => {
       const ts = startMs + i * step
       return { ts, label: formatDate(ts), pos: (i / (count - 1)) * 100 }
     })
   }, [days, rangeMs, startMs])
+
+  const testnetMarkers = useMemo(() => buildMarkerLayout(testnet, startMs, rangeMs), [testnet, startMs, rangeMs])
+  const mainnetMarkers = useMemo(() => buildMarkerLayout(mainnet, startMs, rangeMs), [mainnet, startMs, rangeMs])
+  const testnetLaneCount = markerLaneCount(testnetMarkers)
+  const mainnetLaneCount = markerLaneCount(mainnetMarkers)
+  const topHeight = Math.max(40, testnetLaneCount * MARKER_ROW_HEIGHT + MARKER_STEM_HEIGHT + 10)
+  const bottomHeight = Math.max(40, mainnetLaneCount * MARKER_ROW_HEIGHT + MARKER_STEM_HEIGHT + 10)
+  const chartHeight = topHeight + bottomHeight + 2
 
   const tnSegments = useMemo(() => {
     const sorted = [...testnet].sort((a, b) => a.timestamp - b.timestamp)
@@ -255,8 +278,8 @@ function CombinedTimeline({
   const handleMouseMove = useCallback(
     (e: React.MouseEvent) => {
       const rect = e.currentTarget.getBoundingClientRect()
-      const innerX = e.clientX - rect.left - 12
-      const innerW = rect.width - 24
+      const innerX = e.clientX - rect.left - TIMELINE_INSET
+      const innerW = rect.width - TIMELINE_INSET * 2
       const pct = Math.max(0, Math.min(100, (innerX / innerW) * 100))
       setCursorPct(pct)
       setCursorTs(startMs + (rangeMs * pct) / 100)
@@ -353,6 +376,11 @@ function CombinedTimeline({
 
   const hasTn = testnet.length > 0
   const hasMn = mainnet.length > 0
+  const allUpgrades = [
+    ...testnet.map((upgrade) => ({ chain: 'tn' as const, upgrade })),
+    ...mainnet.map((upgrade) => ({ chain: 'mn' as const, upgrade })),
+  ]
+  const latestUpgrade = allUpgrades.sort((a, b) => b.upgrade.timestamp - a.upgrade.timestamp)[0]
 
   if (!hasTn && !hasMn) {
     return (
@@ -364,11 +392,69 @@ function CombinedTimeline({
     )
   }
 
-  const renderMarker = (upgrade: RuntimeUpgrade, color: string, above: boolean, chain: ChainSide) => {
-    const pos = ((upgrade.timestamp - startMs) / rangeMs) * 100
+  const renderMarker = (marker: TimelineMarker, color: string, above: boolean, chain: ChainSide) => {
+    const { upgrade, pos, lane } = marker
     const isSel = selected?.chain === chain && selected.upgrade.block === upgrade.block
-    const ct = (upgrade as any).changeType
-    const changeColor = ct === 'both' ? '#fa8c16' : ct === 'added' ? '#49aa19' : ct === 'removed' ? '#ff4d4f' : color
+    const markerColor = changeColor(upgrade, color)
+    const anchorStyle = markerAnchorStyle(pos)
+    const labelStyle = markerLabelStyle(pos)
+    const stemHeight = MARKER_STEM_HEIGHT + lane * MARKER_ROW_HEIGHT
+    const rootTop = above ? topHeight - stemHeight - MARKER_LABEL_HEIGHT : topHeight + 2
+    const changeType = upgrade.changeType
+    const stem = (
+      <div
+        style={{
+          width: isSel ? 3 : 2,
+          height: stemHeight,
+          background: `linear-gradient(${above ? '180deg' : '0deg'}, ${markerColor}, ${markerColor}99)`,
+          borderRadius: 2,
+          boxShadow: isSel ? `0 0 0 3px ${markerColor}22` : undefined,
+          opacity: isSel ? 1 : 0.86,
+          transition: 'height 0.15s, opacity 0.15s, box-shadow 0.15s',
+        }}
+      />
+    )
+    const label = (
+      <div
+        aria-hidden="true"
+        style={{
+          width: MARKER_WIDTH,
+          minHeight: 28,
+          ...labelStyle,
+          font: 'inherit',
+          color: 'inherit',
+          cursor: 'inherit',
+          textAlign: 'left',
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'center',
+          gap: 0,
+          padding: '1px 4px',
+          border: `1px solid ${isSel ? `${markerColor}88` : 'rgba(255,255,255,0.1)'}`,
+          borderLeftColor: markerColor,
+          borderRadius: 3,
+          background: isSel ? 'rgba(20,20,20,0.52)' : 'rgba(20,20,20,0.22)',
+          filter: isSel ? `drop-shadow(0 0 8px ${markerColor}55)` : undefined,
+          transition: 'border-color 0.15s, filter 0.15s',
+        }}
+      >
+        <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <Typography.Text style={{ fontSize: 11, fontWeight: isSel ? 700 : 600, color }}>v{upgrade.specVersion}</Typography.Text>
+          <span style={{ display: 'flex', gap: 2, flexShrink: 0, opacity: 0.95 }}>
+            {(!changeType || changeType === 'none') && <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#5f6368' }} />}
+            {(changeType === 'added' || changeType === 'both') && (
+              <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#49aa19' }} />
+            )}
+            {(changeType === 'removed' || changeType === 'both') && (
+              <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#ff4d4f' }} />
+            )}
+          </span>
+        </span>
+        <Typography.Text type="secondary" style={{ fontSize: 10, lineHeight: 1.1 }}>
+          {formatDate(upgrade.timestamp)}
+        </Typography.Text>
+      </div>
+    )
 
     return (
       <div
@@ -376,196 +462,47 @@ function CombinedTimeline({
         style={{
           position: 'absolute',
           left: `${pos}%`,
-          [above ? 'bottom' : 'top']: 0,
-          transform: 'translateX(-50%)',
+          top: rootTop,
+          width: MARKER_WIDTH + 8,
+          ...anchorStyle,
           display: 'flex',
-          flexDirection: above ? 'column' : 'column-reverse',
-          alignItems: 'center',
+          flexDirection: 'column',
+          zIndex: isSel ? 5 : 4,
+          pointerEvents: 'none',
         }}
       >
-        <div
-          style={{
-            width: isSel ? 3 : 2,
-            height: 24,
-            background: changeColor,
-            borderRadius: 1,
-            transition: 'width 0.15s, opacity 0.15s',
-            opacity: isSel ? 1 : 0.8,
-            margin: '0 auto',
-          }}
-        />
-        <button
-          type="button"
-          style={{
-            background: 'none',
-            border: 'none',
-            padding: 0,
-            font: 'inherit',
-            color: 'inherit',
-            cursor: 'pointer',
-            textAlign: 'center',
-            marginTop: 4,
-            whiteSpace: 'nowrap',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-          }}
-          onClick={(e) => {
-            e.stopPropagation()
-            setSelected(isSel ? null : { chain, upgrade })
-          }}
-          tabIndex={0}
-        >
-          <Typography.Text style={{ fontSize: isSel ? 12 : 11, fontWeight: isSel ? 700 : 600, color }}>
-            v{upgrade.specVersion}
-          </Typography.Text>
-          <div style={{ display: 'flex', gap: 2, marginTop: 2 }}>
-            {(!ct || ct === 'none') && <div style={{ width: 6, height: 6, borderRadius: '50%', background: '#555' }} />}
-            {(ct === 'added' || ct === 'both') && <div style={{ width: 6, height: 6, borderRadius: '50%', background: '#49aa19' }} />}
-            {(ct === 'removed' || ct === 'both') && <div style={{ width: 6, height: 6, borderRadius: '50%', background: '#ff4d4f' }} />}
-          </div>
-          <Typography.Text type="secondary" style={{ fontSize: 10 }}>
-            {formatDate(upgrade.timestamp)}
-          </Typography.Text>
-        </button>
+        {above ? label : stem}
+        {above ? stem : label}
       </div>
+    )
+  }
+
+  const renderSegmentHighlight = (segment: (typeof tnSegments)[number], chain: ChainSide, color: string, selectedHighlight = false) => {
+    const bounds = segmentBounds(segment.start, segment.end, startMs, rangeMs)
+    return (
+      <div
+        key={`${selectedHighlight ? 'selected' : 'hover'}-${chain}-${segment.upgrade.block}`}
+        style={{
+          position: 'absolute',
+          left: `${bounds.left}%`,
+          width: `${bounds.width}%`,
+          top: chain === 'tn' ? 0 : topHeight + 2,
+          height: chain === 'tn' ? topHeight : bottomHeight,
+          background: selectedHighlight ? 'rgba(255,255,255,0.045)' : `${color}16`,
+          borderLeft: `1px solid ${selectedHighlight ? 'rgba(255,255,255,0.14)' : `${color}44`}`,
+          borderRight: `1px solid ${selectedHighlight ? 'rgba(255,255,255,0.14)' : `${color}44`}`,
+          boxShadow: selectedHighlight ? 'inset 0 0 0 1px rgba(255,255,255,0.025)' : undefined,
+          pointerEvents: 'none',
+          zIndex: selectedHighlight ? 1 : 2,
+        }}
+      />
     )
   }
 
   return (
     <>
-      <div
-        ref={timelineRef}
-        onMouseMove={handleMouseMove}
-        onMouseLeave={handleMouseLeave}
-        onClick={handleClick}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') setSelected(null)
-        }}
-        style={{ position: 'relative', padding: '80px 0 56px', cursor: cursorTs !== null ? 'pointer' : 'default' }}
-      >
-        {/* Segment highlights */}
-        {(hoveredTn || hoveredMn || selectedSegment) && (
-          <div style={{ position: 'absolute', top: 0, left: 12, right: 12, bottom: 0, pointerEvents: 'none' }}>
-            {/* Selected segment — always visible when an upgrade is selected */}
-            {selectedSegment && (
-              <div
-                style={{
-                  position: 'absolute',
-                  left: `${((selectedSegment.start - startMs) / rangeMs) * 100}%`,
-                  width: `${((selectedSegment.end - selectedSegment.start) / rangeMs) * 100}%`,
-                  top: selected?.chain === 'tn' ? 0 : '50%',
-                  bottom: selected?.chain === 'tn' ? '50%' : 0,
-                  background: 'rgba(255,255,255,0.04)',
-                  borderLeft: '1px solid rgba(255,255,255,0.12)',
-                  borderRight: '1px solid rgba(255,255,255,0.12)',
-                }}
-              />
-            )}
-            {/* Hovered segments — on top of selection */}
-            {hoveredTn && (
-              <div
-                style={{
-                  position: 'absolute',
-                  left: `${((hoveredTn.start - startMs) / rangeMs) * 100}%`,
-                  width: `${((hoveredTn.end - hoveredTn.start) / rangeMs) * 100}%`,
-                  top: 0,
-                  bottom: '50%',
-                  background: `${TESTNET_COLOR}18`,
-                  borderLeft: `1px solid ${TESTNET_COLOR}44`,
-                  borderRight: `1px solid ${TESTNET_COLOR}44`,
-                }}
-              />
-            )}
-            {hoveredMn && (
-              <div
-                style={{
-                  position: 'absolute',
-                  left: `${((hoveredMn.start - startMs) / rangeMs) * 100}%`,
-                  width: `${((hoveredMn.end - hoveredMn.start) / rangeMs) * 100}%`,
-                  top: '50%',
-                  bottom: 0,
-                  background: `${MAINNET_COLOR}18`,
-                  borderLeft: `1px solid ${MAINNET_COLOR}44`,
-                  borderRight: `1px solid ${MAINNET_COLOR}44`,
-                }}
-              />
-            )}
-          </div>
-        )}
-
-        {/* Testnet dots above the line */}
-        <div style={{ position: 'relative', height: 0, margin: '0 12px' }}>
-          {testnet.map((u) => renderMarker(u, TESTNET_COLOR, true, 'tn'))}
-        </div>
-
-        {/* Horizontal line + cursor indicator */}
-        <div ref={lineRef} style={{ position: 'relative', height: 2, background: LINE_COLOR, margin: '0 12px' }}>
-          {cursorPct !== null && (
-            <div
-              style={{
-                position: 'absolute',
-                left: `${cursorPct}%`,
-                top: -4,
-                transform: 'translateX(-50%)',
-                pointerEvents: 'none',
-              }}
-            >
-              <div
-                style={{
-                  width: 0,
-                  height: 0,
-                  borderLeft: '5px solid transparent',
-                  borderRight: '5px solid transparent',
-                  borderTop: '5px solid rgba(255,255,255,0.6)',
-                  margin: '0 auto',
-                }}
-              />
-            </div>
-          )}
-        </div>
-
-        {/* Mainnet dots below the line */}
-        <div style={{ position: 'relative', height: 0, margin: '0 12px' }}>
-          {mainnet.map((u) => renderMarker(u, MAINNET_COLOR, false, 'mn'))}
-        </div>
-
-        {/* Date tick marks */}
-        <div style={{ position: 'relative', margin: '0 12px' }}>
-          {dateMarkers.map((m) => (
-            <div
-              key={m.label}
-              style={{
-                position: 'absolute',
-                left: `${m.pos}%`,
-                top: 0,
-                transform: 'translateX(-50%)',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              <div style={{ width: 1, height: 10, background: TICK_COLOR, margin: '0 auto 4px' }} />
-              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                {m.label}
-              </Typography.Text>
-            </div>
-          ))}
-        </div>
-
-        {/* Cursor date */}
-        <div style={{ textAlign: 'center', marginTop: 24, height: 18 }}>
-          {cursorTs !== null ? (
-            <Typography.Text type="secondary" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
-              {formatFullDate(cursorTs)}
-            </Typography.Text>
-          ) : (
-            <Typography.Text type="secondary" style={{ fontSize: 12, visibility: 'hidden' }}>
-              &nbsp;
-            </Typography.Text>
-          )}
-        </div>
-
-        {/* Legend */}
-        <div style={{ position: 'absolute', right: 12, top: 0, display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+      <div style={{ display: 'grid', gap: 10 }}>
+        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
           {testnetApi && (
             <Space size={4}>
               <div style={{ width: 10, height: 10, borderRadius: '50%', background: TESTNET_COLOR }} />
@@ -585,9 +522,191 @@ function CombinedTimeline({
             <Typography.Text style={{ fontSize: 11, color: '#ff4d4f' }}>−removed</Typography.Text>
           </Space>
         </div>
+
+        <div style={{ overflowX: 'auto', overflowY: 'visible', padding: '4px 0 2px' }}>
+          <div
+            ref={timelineRef}
+            onMouseMove={handleMouseMove}
+            onMouseLeave={handleMouseLeave}
+            onClick={handleClick}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setSelected(null)
+            }}
+            style={{
+              position: 'relative',
+              minWidth: TIMELINE_MIN_WIDTH,
+              cursor: 'pointer',
+            }}
+          >
+            <div
+              style={{
+                position: 'relative',
+                height: chartHeight,
+                margin: `0 ${TIMELINE_INSET}px`,
+                borderRadius: 8,
+                background: 'linear-gradient(180deg, rgba(250,140,22,0.045), rgba(22,119,255,0.045))',
+                overflow: 'visible',
+              }}
+            >
+              {(hoveredTn || hoveredMn || selectedSegment) && (
+                <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
+                  {selectedSegment &&
+                    selected &&
+                    renderSegmentHighlight(selectedSegment, selected.chain, selected.chain === 'tn' ? TESTNET_COLOR : MAINNET_COLOR, true)}
+                  {hoveredTn && renderSegmentHighlight(hoveredTn, 'tn', TESTNET_COLOR)}
+                  {hoveredMn && renderSegmentHighlight(hoveredMn, 'mn', MAINNET_COLOR)}
+                </div>
+              )}
+
+              <div
+                ref={lineRef}
+                style={{
+                  position: 'absolute',
+                  left: 0,
+                  right: 0,
+                  top: topHeight,
+                  height: 2,
+                  background: LINE_COLOR,
+                  boxShadow: '0 0 0 1px rgba(255,255,255,0.02)',
+                  zIndex: 3,
+                }}
+              >
+                {cursorPct !== null && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: `${cursorPct}%`,
+                      top: -6,
+                      width: 1,
+                      height: chartHeight,
+                      transform: `translate(-50%, -${topHeight}px)`,
+                      background: 'rgba(255,255,255,0.18)',
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: topHeight - 5,
+                        left: -5,
+                        width: 0,
+                        height: 0,
+                        borderLeft: '5px solid transparent',
+                        borderRight: '5px solid transparent',
+                        borderTop: '6px solid rgba(255,255,255,0.64)',
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {testnetMarkers.map((marker) => renderMarker(marker, TESTNET_COLOR, true, 'tn'))}
+              {mainnetMarkers.map((marker) => renderMarker(marker, MAINNET_COLOR, false, 'mn'))}
+            </div>
+
+            <div style={{ position: 'relative', height: 34, margin: `0 ${TIMELINE_INSET}px` }}>
+              {dateMarkers.map((m) => (
+                <div
+                  key={m.ts}
+                  style={{
+                    position: 'absolute',
+                    left: `${m.pos}%`,
+                    top: 0,
+                    transform: m.pos < 5 ? 'translateX(0)' : m.pos > 95 ? 'translateX(-100%)' : 'translateX(-50%)',
+                    whiteSpace: 'nowrap',
+                    textAlign: m.pos < 5 ? 'left' : m.pos > 95 ? 'right' : 'center',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: 1,
+                      height: 10,
+                      background: TICK_COLOR,
+                      margin: m.pos < 5 ? '0 0 4px' : m.pos > 95 ? '0 0 4px auto' : '0 auto 4px',
+                    }}
+                  />
+                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                    {m.label}
+                  </Typography.Text>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div style={{ textAlign: 'center', minHeight: 18 }}>
+          {cursorTs !== null ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
+              {formatFullDate(cursorTs)}
+            </Typography.Text>
+          ) : (
+            <Typography.Text type="secondary" style={{ fontSize: 12, visibility: 'hidden' }}>
+              &nbsp;
+            </Typography.Text>
+          )}
+        </div>
       </div>
 
       {/* Detail panel */}
+      {!selected && (
+        <div
+          style={{
+            marginTop: -8,
+            marginBottom: 8,
+            padding: '12px 16px',
+            background: 'rgba(255,255,255,0.035)',
+            borderRadius: 6,
+            border: '1px solid rgba(255,255,255,0.08)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            gap: 16,
+            alignItems: 'center',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div>
+            <Typography.Text strong style={{ fontSize: 14 }}>
+              Select a runtime upgrade
+            </Typography.Text>
+            <Typography.Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
+              Click any version marker to inspect its block and metadata diff.
+            </Typography.Text>
+          </div>
+          <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap' }}>
+            {testnetApi && (
+              <div>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                  {testnetLabel}
+                </Typography.Text>
+                <br />
+                <Typography.Text style={{ fontSize: 13 }}>
+                  {testnet.length} upgrade{testnet.length === 1 ? '' : 's'}
+                </Typography.Text>
+              </div>
+            )}
+            <div>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                {mainnetLabel}
+              </Typography.Text>
+              <br />
+              <Typography.Text style={{ fontSize: 13 }}>
+                {mainnet.length} upgrade{mainnet.length === 1 ? '' : 's'}
+              </Typography.Text>
+            </div>
+            {latestUpgrade && (
+              <div>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                  Latest
+                </Typography.Text>
+                <br />
+                <Typography.Text style={{ fontSize: 13 }}>
+                  {latestUpgrade.chain === 'tn' ? testnetLabel : mainnetLabel} v{latestUpgrade.upgrade.specVersion}
+                </Typography.Text>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       {selected && (
         <div
           style={{
